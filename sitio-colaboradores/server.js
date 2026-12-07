@@ -24,6 +24,25 @@ const HASH_FALSO = bcrypt.hashSync('relleno-no-valido', 10);
 const LARGO_MIN_CLAVE = 8;
 const LARGO_MAX_CLAVE = 72; // bcrypt ignora lo que pase de 72 bytes
 
+// Una página distinta por cada rol
+const PAGINAS_ROL = {
+  empleado: {
+    ruta: '/empleado',
+    titulo: 'Portal del empleado',
+    descripcion: 'Aquí encontrarás las herramientas de trabajo diario del colaborador.'
+  },
+  administrador: {
+    ruta: '/administrador',
+    titulo: 'Panel de administración',
+    descripcion: 'Desde este panel se gestionan los usuarios y la configuración de la asociación.'
+  },
+  emprendedor: {
+    ruta: '/emprendedor',
+    titulo: 'Portal del emprendedor',
+    descripcion: 'Aquí los emprendedores consultan los servicios y recursos de la asociación.'
+  }
+};
+
 // Necesario porque Caddy va delante y termina el HTTPS
 app.set('trust proxy', 1);
 
@@ -68,9 +87,11 @@ function pagina(titulo, contenido, claseExtra = '') {
 </html>`;
 }
 
-// A dónde debe ir un usuario autenticado según su estado
+// A dónde debe ir un usuario autenticado según su estado y su rol
 function destinoDe(usuario) {
-  return usuario.debeCambiarClave ? '/cambiar-clave' : '/panel';
+  if (usuario.debeCambiarClave) return '/cambiar-clave';
+  const info = PAGINAS_ROL[usuario.rol];
+  return info ? info.ruta : '/logout'; // rol desconocido: se cierra la sesión
 }
 
 function paginaLogin(error, email) {
@@ -127,6 +148,14 @@ function paginaCambioClave(usuario, error) {
   `);
 }
 
+function paginaAccesoDenegado(usuario) {
+  return pagina('Acceso denegado', `
+    <h1>Acceso denegado</h1>
+    <p>No tienes permiso para ver esta página con tu rol actual.</p>
+    <a class="boton-salir" href="${destinoDe(usuario)}">Ir a mi página</a>
+  `);
+}
+
 function validarNuevaClave(actual, nueva, confirmar) {
   if (!actual || !nueva || !confirmar) return 'Completa todos los campos.';
   if (nueva !== confirmar) return 'La nueva contraseña y su confirmación no coinciden.';
@@ -151,6 +180,14 @@ function requiereSesion(req, res, next) {
 function requiereClaveActualizada(req, res, next) {
   if (req.session.usuario.debeCambiarClave) return res.redirect('/cambiar-clave');
   next();
+}
+
+// 3) Debe tener el rol de la página
+function requiereRol(rol) {
+  return (req, res, next) => {
+    if (req.session.usuario.rol === rol) return next();
+    res.status(403).send(paginaAccesoDenegado(req.session.usuario));
+  };
 }
 
 // ---------- Rutas ----------
@@ -198,7 +235,7 @@ app.post('/login', async (req, res) => {
         rol: usuario.rol,
         debeCambiarClave: Boolean(usuario.debe_cambiar_clave)
       };
-      // Primer inicio de sesión -> cambio de contraseña; si no, el panel
+      // Primer inicio de sesión -> cambio de contraseña; si no, la página de su rol
       res.redirect(destinoDe(req.session.usuario));
     });
   } catch (error) {
@@ -248,16 +285,29 @@ app.post('/cambiar-clave', requiereSesion, async (req, res) => {
   }
 });
 
-// Panel protegido: exige sesión y contraseña ya cambiada
-app.get('/panel', requiereSesion, requiereClaveActualizada, (req, res) => {
-  const { email, rol } = req.session.usuario;
-  res.send(pagina('Panel', `
-    <h1 id="etiqueta-bienvenida">Bienvenido al portal de colaboradores</h1>
-    <p>${escapar(email)}</p>
-    <p class="rol">Rol: ${escapar(rol)}</p>
-    <a class="boton-salir" href="/cambiar-clave">Cambiar contraseña</a>
-    <a class="boton-salir" href="/logout">Cerrar sesión</a>
-  `));
+// /panel se conserva como atajo hacia la página del rol
+app.get('/panel', requiereSesion, (req, res) => {
+  res.redirect(destinoDe(req.session.usuario));
+});
+
+// Una ruta protegida por cada rol: /empleado, /administrador y /emprendedor
+Object.entries(PAGINAS_ROL).forEach(([rol, info]) => {
+  app.get(
+    info.ruta,
+    requiereSesion,
+    requiereClaveActualizada,
+    requiereRol(rol),
+    (req, res) => {
+      res.send(pagina(info.titulo, `
+        <h1 id="etiqueta-bienvenida">${escapar(info.titulo)}</h1>
+        <p>${escapar(req.session.usuario.email)}</p>
+        <p class="rol">Rol: ${escapar(rol)}</p>
+        <p>${escapar(info.descripcion)}</p>
+        <a class="boton-salir" href="/cambiar-clave">Cambiar contraseña</a>
+        <a class="boton-salir" href="/logout">Cerrar sesión</a>
+      `, `rol-${rol}`));
+    }
+  );
 });
 
 app.get('/logout', (req, res) => {

@@ -93,3 +93,7 @@ button:hover { background: #1a5ccc; }
 }
 
 .boton-salir { margin: 1rem 0.25rem 0; }
+
+.rol-empleado { border-top: 6px solid #1f6feb; }
+.rol-administrador { border-top: 6px solid #8250df; }
+.rol-emprendedor { border-top: 6px solid #1a7f37; }
