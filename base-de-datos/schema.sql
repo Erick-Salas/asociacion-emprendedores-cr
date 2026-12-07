@@ -6,6 +6,7 @@ CREATE TABLE usuarios (
   email VARCHAR(150) NOT NULL UNIQUE,
   password_hash VARCHAR(100) NOT NULL,
   rol ENUM('empleado','administrador','emprendedor') NOT NULL,
+  debe_cambiar_clave BOOLEAN NOT NULL DEFAULT TRUE,
   fecha_creacion TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
