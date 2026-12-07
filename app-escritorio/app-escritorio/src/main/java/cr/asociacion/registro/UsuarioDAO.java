@@ -10,7 +10,7 @@ public class UsuarioDAO {
 
     public void registrar(String email, String claveProvisional, String rol) throws SQLException {
         String hash = BCrypt.hashpw(claveProvisional, BCrypt.gensalt(10));
-        String sql = "INSERT INTO usuarios (email, password_hash, rol) VALUES (?, ?, ?)";
+        String sql = "INSERT INTO usuarios (email, password_hash, rol, debe_cambiar_clave) VALUES (?, ?, ?, TRUE)";
 
         try (Connection conexion = Conexion.obtener();
              PreparedStatement ps = conexion.prepareStatement(sql)) {

@@ -21,6 +21,9 @@ const pool = mysql.createPool({
 // la respuesta tarde lo mismo y no revele qué correos están registrados
 const HASH_FALSO = bcrypt.hashSync('relleno-no-valido', 10);
 
+const LARGO_MIN_CLAVE = 8;
+const LARGO_MAX_CLAVE = 72; // bcrypt ignora lo que pase de 72 bytes
+
 // Necesario porque Caddy va delante y termina el HTTPS
 app.set('trust proxy', 1);
 
@@ -39,6 +42,8 @@ app.use(session({
   }
 }));
 
+// ---------- Utilidades ----------
+
 // Evita inyectar HTML con datos del usuario
 function escapar(texto) {
   return String(texto)
@@ -48,19 +53,24 @@ function escapar(texto) {
     .replace(/"/g, '&quot;');
 }
 
-function pagina(titulo, contenido) {
+function pagina(titulo, contenido, claseExtra = '') {
   return `<!DOCTYPE html>
 <html lang="es">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>${titulo}</title>
+  <title>${escapar(titulo)}</title>
   <link rel="stylesheet" href="/estilos.css">
 </head>
 <body>
-  <main class="tarjeta">${contenido}</main>
+  <main class="tarjeta ${claseExtra}">${contenido}</main>
 </body>
 </html>`;
+}
+
+// A dónde debe ir un usuario autenticado según su estado
+function destinoDe(usuario) {
+  return usuario.debeCambiarClave ? '/cambiar-clave' : '/panel';
 }
 
 function paginaLogin(error, email) {
@@ -83,18 +93,71 @@ function paginaLogin(error, email) {
   `);
 }
 
-function requiereSesion(req, res, next) {
-  if (req.session.usuario) {
-    // Evita que el botón "atrás" muestre el panel después de cerrar sesión
-    res.set('Cache-Control', 'no-store');
-    return next();
-  }
-  res.redirect('/');
+function paginaCambioClave(usuario, error) {
+  const aviso = usuario.debeCambiarClave
+    ? '<p class="aviso">Es tu primer inicio de sesión. Por seguridad, debes cambiar la contraseña provisional antes de continuar.</p>'
+    : '';
+  const bloqueError = error
+    ? `<div class="error" role="alert">${escapar(error)}</div>`
+    : '';
+  const volver = usuario.debeCambiarClave
+    ? ''
+    : `<a class="boton-salir" href="${destinoDe(usuario)}">Volver</a>`;
+
+  return pagina('Cambiar contraseña', `
+    <h1>Cambiar contraseña</h1>
+    <p>${escapar(usuario.email)}</p>
+    ${aviso}
+    ${bloqueError}
+    <form method="POST" action="/cambiar-clave">
+      <label for="actual">Contraseña actual</label>
+      <input type="password" id="actual" name="actual" required autofocus autocomplete="current-password">
+
+      <label for="nueva">Nueva contraseña</label>
+      <input type="password" id="nueva" name="nueva" required autocomplete="new-password">
+
+      <label for="confirmar">Confirmar nueva contraseña</label>
+      <input type="password" id="confirmar" name="confirmar" required autocomplete="new-password">
+
+      <p class="requisitos">Mínimo ${LARGO_MIN_CLAVE} caracteres, con al menos una letra y un número.</p>
+      <button type="submit">Guardar contraseña</button>
+    </form>
+    ${volver}
+    <a class="boton-salir" href="/logout">Cerrar sesión</a>
+  `);
 }
+
+function validarNuevaClave(actual, nueva, confirmar) {
+  if (!actual || !nueva || !confirmar) return 'Completa todos los campos.';
+  if (nueva !== confirmar) return 'La nueva contraseña y su confirmación no coinciden.';
+  if (nueva.length < LARGO_MIN_CLAVE) return `La nueva contraseña debe tener al menos ${LARGO_MIN_CLAVE} caracteres.`;
+  if (nueva.length > LARGO_MAX_CLAVE) return `La nueva contraseña no puede superar los ${LARGO_MAX_CLAVE} caracteres.`;
+  if (!/\p{L}/u.test(nueva) || !/\d/.test(nueva)) return 'La nueva contraseña debe incluir al menos una letra y un número.';
+  if (nueva === actual) return 'La nueva contraseña debe ser distinta de la provisional.';
+  return null;
+}
+
+// ---------- Middlewares de acceso ----------
+
+// 1) Debe haber sesión
+function requiereSesion(req, res, next) {
+  if (!req.session.usuario) return res.redirect('/');
+  // Evita que el botón "atrás" muestre páginas protegidas después de cerrar sesión
+  res.set('Cache-Control', 'no-store');
+  next();
+}
+
+// 2) Debe haber cambiado la contraseña provisional
+function requiereClaveActualizada(req, res, next) {
+  if (req.session.usuario.debeCambiarClave) return res.redirect('/cambiar-clave');
+  next();
+}
+
+// ---------- Rutas ----------
 
 // Pantalla de inicio de sesión
 app.get('/', (req, res) => {
-  if (req.session.usuario) return res.redirect('/panel');
+  if (req.session.usuario) return res.redirect(destinoDe(req.session.usuario));
   res.send(paginaLogin());
 });
 
@@ -109,7 +172,7 @@ app.post('/login', async (req, res) => {
 
   try {
     const [filas] = await pool.execute(
-      'SELECT id, email, password_hash, rol FROM usuarios WHERE email = ?',
+      'SELECT id, email, password_hash, rol, debe_cambiar_clave FROM usuarios WHERE email = ?',
       [email]
     );
     const usuario = filas[0];
@@ -129,8 +192,14 @@ app.post('/login', async (req, res) => {
         console.error(err);
         return res.status(500).send(paginaLogin('Error del servidor. Intenta de nuevo.', email));
       }
-      req.session.usuario = { id: usuario.id, email: usuario.email, rol: usuario.rol };
-      res.redirect('/panel');
+      req.session.usuario = {
+        id: usuario.id,
+        email: usuario.email,
+        rol: usuario.rol,
+        debeCambiarClave: Boolean(usuario.debe_cambiar_clave)
+      };
+      // Primer inicio de sesión -> cambio de contraseña; si no, el panel
+      res.redirect(destinoDe(req.session.usuario));
     });
   } catch (error) {
     console.error(error);
@@ -138,13 +207,55 @@ app.post('/login', async (req, res) => {
   }
 });
 
-// Página protegida
-app.get('/panel', requiereSesion, (req, res) => {
+// Página de cambio de contraseña
+app.get('/cambiar-clave', requiereSesion, (req, res) => {
+  res.send(paginaCambioClave(req.session.usuario));
+});
+
+app.post('/cambiar-clave', requiereSesion, async (req, res) => {
+  const usuarioSesion = req.session.usuario;
+  const actual = String(req.body.actual || '');
+  const nueva = String(req.body.nueva || '');
+  const confirmar = String(req.body.confirmar || '');
+
+  const errorValidacion = validarNuevaClave(actual, nueva, confirmar);
+  if (errorValidacion) {
+    return res.status(400).send(paginaCambioClave(usuarioSesion, errorValidacion));
+  }
+
+  try {
+    const [filas] = await pool.execute(
+      'SELECT password_hash FROM usuarios WHERE id = ?',
+      [usuarioSesion.id]
+    );
+
+    // Se vuelve a verificar la contraseña actual (la provisional)
+    if (!filas[0] || !(await bcrypt.compare(actual, filas[0].password_hash))) {
+      return res.status(401).send(paginaCambioClave(usuarioSesion, 'La contraseña actual es incorrecta.'));
+    }
+
+    const nuevoHash = await bcrypt.hash(nueva, 10);
+    await pool.execute(
+      'UPDATE usuarios SET password_hash = ?, debe_cambiar_clave = 0 WHERE id = ?',
+      [nuevoHash, usuarioSesion.id]
+    );
+
+    req.session.usuario.debeCambiarClave = false;
+    res.redirect(destinoDe(req.session.usuario));
+  } catch (error) {
+    console.error(error);
+    res.status(500).send(paginaCambioClave(usuarioSesion, 'Error del servidor. Intenta de nuevo.'));
+  }
+});
+
+// Panel protegido: exige sesión y contraseña ya cambiada
+app.get('/panel', requiereSesion, requiereClaveActualizada, (req, res) => {
   const { email, rol } = req.session.usuario;
   res.send(pagina('Panel', `
     <h1 id="etiqueta-bienvenida">Bienvenido al portal de colaboradores</h1>
     <p>${escapar(email)}</p>
     <p class="rol">Rol: ${escapar(rol)}</p>
+    <a class="boton-salir" href="/cambiar-clave">Cambiar contraseña</a>
     <a class="boton-salir" href="/logout">Cerrar sesión</a>
   `));
 });
